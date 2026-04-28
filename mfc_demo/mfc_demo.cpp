@@ -8,6 +8,9 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <unordered_map>
+#include <thread>
+#include <atomic>
 
 #define MAX_LOADSTRING 100
 
@@ -20,6 +23,8 @@ HWND hEdit1, hEdit2;
 HWND hStatic1, hStatic2;
 std::wstring g_strFile1, g_strFile2;
 std::vector<bool> g_diffLines1, g_diffLines2;
+std::vector<std::wstring> g_lines1, g_lines2;
+std::atomic<bool> g_isProcessing(false);
 
 // 此代码模块中包含的函数的前向声明:
 ATOM                MyRegisterClass(HINSTANCE hInstance);
@@ -29,12 +34,14 @@ INT_PTR CALLBACK    About(HWND, UINT, WPARAM, LPARAM);
 
 // 辅助函数声明
 std::wstring OpenTextFile(HWND hWnd);
-void CompareFiles();
+void CompareFilesFast();
 void DisplayDiff();
 std::vector<std::wstring> SplitLines(const std::wstring& str);
-std::wstring JoinLines(const std::vector<std::wstring>& lines);
-void SetRichEditText(HWND hRichEdit, const std::wstring& text, const std::vector<bool>& diffLines);
+void SetRichEditTextFast(HWND hRichEdit, const std::wstring& text, const std::vector<bool>& diffLines);
 void CreateRichEditControls(HWND hParent);
+std::vector<size_t> HashLines(const std::vector<std::wstring>& lines);
+void FindMatchingLines(const std::vector<size_t>& hash1, const std::vector<size_t>& hash2,
+    std::vector<bool>& match1, std::vector<bool>& match2);
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
                      _In_opt_ HINSTANCE hPrevInstance,
@@ -172,20 +179,68 @@ void CreateRichEditControls(HWND hParent)
         WS_VSCROLL | WS_HSCROLL | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
         nHalfWidth + 10, 35, nHalfWidth - 20, nHeight - 45,
         hParent, (HMENU)1004, hInst, NULL);
+}
 
-    // 设置Rich Edit控件的字体
-    HFONT hEditFont = CreateFont(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        DEFAULT_QUALITY, DEFAULT_PITCH | FF_MODERN, L"Consolas");
+// 简单的字符串哈希函数
+size_t HashString(const std::wstring& str)
+{
+    size_t hash = 5381;
+    for (wchar_t c : str)
+    {
+        hash = ((hash << 5) + hash) + c; // hash * 33 + c
+    }
+    return hash;
+}
+
+// 计算所有行的哈希值
+std::vector<size_t> HashLines(const std::vector<std::wstring>& lines)
+{
+    std::vector<size_t> hashes;
+    hashes.reserve(lines.size());
+    for (const auto& line : lines)
+    {
+        hashes.push_back(HashString(line));
+    }
+    return hashes;
+}
+
+// 使用哈希快速查找匹配的行（基于贪心算法）
+void FindMatchingLines(const std::vector<size_t>& hash1, const std::vector<size_t>& hash2,
+    std::vector<bool>& match1, std::vector<bool>& match2)
+{
+    size_t m = hash1.size();
+    size_t n = hash2.size();
     
-    CHARFORMAT cf = { 0 };
-    cf.cbSize = sizeof(CHARFORMAT);
-    cf.dwMask = CFM_FACE | CFM_SIZE;
-    cf.yHeight = 14 * 20;
-    wcscpy_s(cf.szFaceName, _countof(cf.szFaceName), L"Consolas");
+    match1.assign(m, false);
+    match2.assign(n, false);
     
-    SendMessage(hEdit1, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
-    SendMessage(hEdit2, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+    // 构建hash到行索引的映射（对于重复的行，只记录第一个）
+    std::unordered_map<size_t, std::vector<size_t>> hashToLines2;
+    for (size_t j = 0; j < n; j++)
+    {
+        hashToLines2[hash2[j]].push_back(j);
+    }
+    
+    // 使用贪心算法：从前往后匹配
+    size_t lastJ = 0;
+    for (size_t i = 0; i < m; i++)
+    {
+        auto it = hashToLines2.find(hash1[i]);
+        if (it != hashToLines2.end())
+        {
+            // 找到第一个 >= lastJ 的匹配行
+            for (size_t j : it->second)
+            {
+                if (j >= lastJ)
+                {
+                    match1[i] = true;
+                    match2[j] = true;
+                    lastJ = j + 1;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 // 打开文本文件
@@ -208,16 +263,19 @@ std::wstring OpenTextFile(HWND hWnd)
     if (GetOpenFileName(&ofn))
     {
         // 读取文件内容
-        std::ifstream file(szFile, std::ios::binary);
+        std::ifstream file(szFile, std::ios::binary | std::ios::ate);
         if (file.is_open())
         {
-            std::string strContent((std::istreambuf_iterator<char>(file)),
-                std::istreambuf_iterator<char>());
+            std::streampos size = file.tellg();
+            file.seekg(0, std::ios::beg);
+            
+            std::string strContent(static_cast<size_t>(size), '\0');
+            file.read(&strContent[0], size);
             file.close();
 
-            // 转换为宽字符
+            // 转换为宽字符 - 先尝试UTF-8
             int nLen = MultiByteToWideChar(CP_UTF8, 0, strContent.c_str(), -1, NULL, 0);
-            if (nLen > 0)
+            if (nLen > 1)
             {
                 std::wstring wstrContent(nLen - 1, 0);
                 MultiByteToWideChar(CP_UTF8, 0, strContent.c_str(), -1, &wstrContent[0], nLen);
@@ -227,7 +285,7 @@ std::wstring OpenTextFile(HWND hWnd)
             {
                 // 尝试使用ANSI编码
                 nLen = MultiByteToWideChar(CP_ACP, 0, strContent.c_str(), -1, NULL, 0);
-                if (nLen > 0)
+                if (nLen > 1)
                 {
                     std::wstring wstrContent(nLen - 1, 0);
                     MultiByteToWideChar(CP_ACP, 0, strContent.c_str(), -1, &wstrContent[0], nLen);
@@ -243,148 +301,175 @@ std::wstring OpenTextFile(HWND hWnd)
 std::vector<std::wstring> SplitLines(const std::wstring& str)
 {
     std::vector<std::wstring> lines;
-    std::wstring line;
-    std::wistringstream stream(str);
+    if (str.empty())
+        return lines;
     
-    while (std::getline(stream, line))
+    lines.reserve(10000); // 预分配空间
+    
+    size_t pos = 0;
+    size_t prev = 0;
+    
+    while ((pos = str.find_first_of(L"\r\n", prev)) != std::wstring::npos)
     {
-        // 移除回车符
-        if (!line.empty() && line.back() == L'\r')
+        lines.push_back(str.substr(prev, pos - prev));
+        
+        // 处理 \r\n 组合
+        if (str[pos] == L'\r' && pos + 1 < str.length() && str[pos + 1] == L'\n')
         {
-            line.pop_back();
-        }
-        lines.push_back(line);
-    }
-    return lines;
-}
-
-// 连接行
-std::wstring JoinLines(const std::vector<std::wstring>& lines)
-{
-    std::wstring result;
-    for (const auto& line : lines)
-    {
-        result += line + L"\r\n";
-    }
-    return result;
-}
-
-// 计算最长公共子序列
-std::vector<std::pair<int, int>> LCS(const std::vector<std::wstring>& lines1, const std::vector<std::wstring>& lines2)
-{
-    int m = lines1.size();
-    int n = lines2.size();
-    
-    std::vector<std::vector<int>> dp(m + 1, std::vector<int>(n + 1, 0));
-    
-    for (int i = 1; i <= m; i++)
-    {
-        for (int j = 1; j <= n; j++)
-        {
-            if (lines1[i - 1] == lines2[j - 1])
-            {
-                dp[i][j] = dp[i - 1][j - 1] + 1;
-            }
-            else
-            {
-                dp[i][j] = max(dp[i - 1][j], dp[i][j - 1]);
-            }
-        }
-    }
-    
-    // 回溯找到匹配的行
-    std::vector<std::pair<int, int>> matches;
-    int i = m, j = n;
-    
-    while (i > 0 && j > 0)
-    {
-        if (lines1[i - 1] == lines2[j - 1])
-        {
-            matches.push_back({ i - 1, j - 1 });
-            i--;
-            j--;
-        }
-        else if (dp[i - 1][j] > dp[i][j - 1])
-        {
-            i--;
+            prev = pos + 2;
         }
         else
         {
-            j--;
+            prev = pos + 1;
         }
     }
     
-    std::reverse(matches.begin(), matches.end());
-    return matches;
+    // 添加最后一行
+    if (prev < str.length())
+    {
+        lines.push_back(str.substr(prev));
+    }
+    else if (prev == str.length() && !str.empty())
+    {
+        // 文件以换行符结尾
+        lines.push_back(L"");
+    }
+    
+    return lines;
 }
 
-// 比对文件
-void CompareFiles()
+// 快速比对文件（使用基于哈希的贪心算法）
+void CompareFilesFast()
 {
     g_diffLines1.clear();
     g_diffLines2.clear();
+    g_lines1.clear();
+    g_lines2.clear();
     
     if (g_strFile1.empty() && g_strFile2.empty())
         return;
     
-    std::vector<std::wstring> lines1 = SplitLines(g_strFile1);
-    std::vector<std::wstring> lines2 = SplitLines(g_strFile2);
-    
-    // 初始化所有行为不同
-    g_diffLines1.resize(lines1.size(), true);
-    g_diffLines2.resize(lines2.size(), true);
-    
-    // 找到匹配的行
-    std::vector<std::pair<int, int>> matches = LCS(lines1, lines2);
-    
-    // 标记匹配的行为相同
-    for (const auto& match : matches)
+    // 分割行
+    if (!g_strFile1.empty())
     {
-        g_diffLines1[match.first] = false;
-        g_diffLines2[match.second] = false;
+        g_lines1 = SplitLines(g_strFile1);
+        g_diffLines1.resize(g_lines1.size(), true);
+    }
+    
+    if (!g_strFile2.empty())
+    {
+        g_lines2 = SplitLines(g_strFile2);
+        g_diffLines2.resize(g_lines2.size(), true);
+    }
+    
+    // 如果只有一个文件，不需要比对
+    if (g_strFile1.empty() || g_strFile2.empty())
+        return;
+    
+    // 计算哈希值
+    std::vector<size_t> hash1 = HashLines(g_lines1);
+    std::vector<size_t> hash2 = HashLines(g_lines2);
+    
+    // 查找匹配的行
+    std::vector<bool> match1, match2;
+    FindMatchingLines(hash1, hash2, match1, match2);
+    
+    // 标记差异行
+    for (size_t i = 0; i < match1.size(); i++)
+    {
+        if (match1[i])
+        {
+            g_diffLines1[i] = false;
+        }
+    }
+    
+    for (size_t j = 0; j < match2.size(); j++)
+    {
+        if (match2[j])
+        {
+            g_diffLines2[j] = false;
+        }
     }
 }
 
-// 设置Rich Edit文本和颜色
-void SetRichEditText(HWND hRichEdit, const std::wstring& text, const std::vector<bool>& diffLines)
+// 快速设置Rich Edit文本和颜色
+void SetRichEditTextFast(HWND hRichEdit, const std::wstring& text, const std::vector<bool>& diffLines)
 {
-    std::vector<std::wstring> lines = SplitLines(text);
+    if (!hRichEdit)
+        return;
     
-    // 清空现有内容
-    SendMessage(hRichEdit, WM_SETTEXT, 0, (LPARAM)L"");
+    // 禁止重绘以提高性能
+    SendMessage(hRichEdit, WM_SETREDRAW, FALSE, 0);
     
+    // 先设置所有文本
+    SendMessage(hRichEdit, WM_SETTEXT, 0, (LPARAM)text.c_str());
+    
+    // 设置默认字体和颜色（黑色）
     CHARFORMAT cf = { 0 };
     cf.cbSize = sizeof(CHARFORMAT);
     cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
+    cf.crTextColor = RGB(0, 0, 0); // 黑色
     cf.yHeight = 14 * 20;
     wcscpy_s(cf.szFaceName, _countof(cf.szFaceName), L"Consolas");
     
-    for (size_t i = 0; i < lines.size(); i++)
+    // 全选并应用默认格式
+    SendMessage(hRichEdit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
+    
+    // 如果没有差异标记，直接返回
+    if (diffLines.empty())
     {
-        // 设置颜色
-        if (i < diffLines.size() && diffLines[i])
+        SendMessage(hRichEdit, WM_SETREDRAW, TRUE, 0);
+        return;
+    }
+    
+    // 计算每一行的起始和结束位置
+    std::vector<long> lineStarts;
+    lineStarts.reserve(diffLines.size() + 1);
+    
+    long pos = 0;
+    lineStarts.push_back(0);
+    
+    for (size_t i = 0; i < text.length(); i++)
+    {
+        if (text[i] == L'\n')
         {
-            cf.crTextColor = RGB(255, 0, 0); // 红色 - 不同
+            pos = static_cast<long>(i + 1);
+            if (lineStarts.size() <= diffLines.size())
+            {
+                lineStarts.push_back(pos);
+            }
         }
-        else
+    }
+    
+    // 确保有足够的行起始位置
+    while (lineStarts.size() <= diffLines.size())
+    {
+        lineStarts.push_back(static_cast<long>(text.length()));
+    }
+    
+    // 设置红色用于差异行
+    cf.crTextColor = RGB(255, 0, 0); // 红色
+    
+    for (size_t i = 0; i < diffLines.size(); i++)
+    {
+        if (diffLines[i] && i < lineStarts.size() - 1)
         {
-            cf.crTextColor = RGB(0, 0, 0); // 黑色 - 相同
+            long start = lineStarts[i];
+            long end = lineStarts[i + 1];
+            
+            // 选中当前行并设置红色
+            SendMessage(hRichEdit, EM_SETSEL, start, end);
+            SendMessage(hRichEdit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
         }
-        
-        SendMessage(hRichEdit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
-        
-        // 获取当前选择位置
-        CHARRANGE cr;
-        SendMessage(hRichEdit, EM_EXGETSEL, 0, (LPARAM)&cr);
-        
-        // 插入文本
-        std::wstring lineWithNewline = lines[i] + L"\r\n";
-        SendMessage(hRichEdit, EM_REPLACESEL, FALSE, (LPARAM)lineWithNewline.c_str());
     }
     
     // 滚动到顶部
     SendMessage(hRichEdit, EM_SETSEL, 0, 0);
     SendMessage(hRichEdit, EM_SCROLLCARET, 0, 0);
+    
+    // 恢复重绘
+    SendMessage(hRichEdit, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(hRichEdit, NULL, TRUE);
 }
 
 // 显示差异
@@ -392,12 +477,12 @@ void DisplayDiff()
 {
     if (hEdit1 && !g_strFile1.empty())
     {
-        SetRichEditText(hEdit1, g_strFile1, g_diffLines1);
+        SetRichEditTextFast(hEdit1, g_strFile1, g_diffLines1);
     }
     
     if (hEdit2 && !g_strFile2.empty())
     {
-        SetRichEditText(hEdit2, g_strFile2, g_diffLines2);
+        SetRichEditTextFast(hEdit2, g_strFile2, g_diffLines2);
     }
 }
 
@@ -454,6 +539,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 break;
             case IDM_OPEN_FILE1:
                 {
+                    // 检查是否正在处理
+                    if (g_isProcessing)
+                    {
+                        MessageBox(hWnd, L"正在处理文件，请稍候...", L"提示", MB_OK | MB_ICONINFORMATION);
+                        break;
+                    }
+                    
                     std::wstring content = OpenTextFile(hWnd);
                     if (!content.empty())
                     {
@@ -461,19 +553,33 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                         if (g_strFile2.empty())
                         {
                             // 只打开了文件1，直接显示
-                            SendMessage(hEdit1, WM_SETTEXT, 0, (LPARAM)g_strFile1.c_str());
+                            std::vector<bool> emptyDiff;
+                            SetRichEditTextFast(hEdit1, g_strFile1, emptyDiff);
                         }
                         else
                         {
                             // 两个文件都已打开，进行比对
-                            CompareFiles();
+                            g_isProcessing = true;
+                            SetCursor(LoadCursor(NULL, IDC_WAIT));
+                            
+                            CompareFilesFast();
                             DisplayDiff();
+                            
+                            SetCursor(LoadCursor(NULL, IDC_ARROW));
+                            g_isProcessing = false;
                         }
                     }
                 }
                 break;
             case IDM_OPEN_FILE2:
                 {
+                    // 检查是否正在处理
+                    if (g_isProcessing)
+                    {
+                        MessageBox(hWnd, L"正在处理文件，请稍候...", L"提示", MB_OK | MB_ICONINFORMATION);
+                        break;
+                    }
+                    
                     std::wstring content = OpenTextFile(hWnd);
                     if (!content.empty())
                     {
@@ -481,13 +587,20 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                         if (g_strFile1.empty())
                         {
                             // 只打开了文件2，直接显示
-                            SendMessage(hEdit2, WM_SETTEXT, 0, (LPARAM)g_strFile2.c_str());
+                            std::vector<bool> emptyDiff;
+                            SetRichEditTextFast(hEdit2, g_strFile2, emptyDiff);
                         }
                         else
                         {
                             // 两个文件都已打开，进行比对
-                            CompareFiles();
+                            g_isProcessing = true;
+                            SetCursor(LoadCursor(NULL, IDC_WAIT));
+                            
+                            CompareFilesFast();
                             DisplayDiff();
+                            
+                            SetCursor(LoadCursor(NULL, IDC_ARROW));
+                            g_isProcessing = false;
                         }
                     }
                 }
@@ -513,7 +626,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     return 0;
 }
 
-// “关于”框的消息处理程序。
+// "关于"框的消息处理程序。
 INT_PTR CALLBACK About(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
 {
     UNREFERENCED_PARAMETER(lParam);
