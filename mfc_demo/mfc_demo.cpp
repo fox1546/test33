@@ -26,6 +26,11 @@ std::vector<bool> g_diffLines1, g_diffLines2;
 std::vector<std::wstring> g_lines1, g_lines2;
 std::atomic<bool> g_isProcessing(false);
 
+// 滚动同步相关变量
+WNDPROC g_pOldEditProc1 = NULL;
+WNDPROC g_pOldEditProc2 = NULL;
+std::atomic<bool> g_isScrollingSync(false);
+
 // 此代码模块中包含的函数的前向声明:
 ATOM                MyRegisterClass(HINSTANCE hInstance);
 BOOL                InitInstance(HINSTANCE, int);
@@ -42,6 +47,9 @@ void CreateRichEditControls(HWND hParent);
 std::vector<size_t> HashLines(const std::vector<std::wstring>& lines);
 void FindMatchingLines(const std::vector<size_t>& hash1, const std::vector<size_t>& hash2,
     std::vector<bool>& match1, std::vector<bool>& match2);
+LRESULT CALLBACK EditSubclassProc1(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
+LRESULT CALLBACK EditSubclassProc2(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
+void SyncScrollPosition(HWND hSource, HWND hTarget);
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
                      _In_opt_ HINSTANCE hPrevInstance,
@@ -179,6 +187,16 @@ void CreateRichEditControls(HWND hParent)
         WS_VSCROLL | WS_HSCROLL | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
         nHalfWidth + 10, 35, nHalfWidth - 20, nHeight - 45,
         hParent, (HMENU)1004, hInst, NULL);
+
+    // 子类化Rich Edit控件以捕获滚动消息
+    if (hEdit1)
+    {
+        g_pOldEditProc1 = (WNDPROC)SetWindowLongPtr(hEdit1, GWLP_WNDPROC, (LONG_PTR)EditSubclassProc1);
+    }
+    if (hEdit2)
+    {
+        g_pOldEditProc2 = (WNDPROC)SetWindowLongPtr(hEdit2, GWLP_WNDPROC, (LONG_PTR)EditSubclassProc2);
+    }
 }
 
 // 简单的字符串哈希函数
@@ -644,4 +662,131 @@ INT_PTR CALLBACK About(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
         break;
     }
     return (INT_PTR)FALSE;
+}
+
+// 同步两个Rich Edit控件的垂直滚动位置
+void SyncScrollPosition(HWND hSource, HWND hTarget)
+{
+    if (!hSource || !hTarget || g_isScrollingSync)
+        return;
+    
+    g_isScrollingSync = true;
+    
+    // 获取源控件的滚动位置
+    POINT ptSource = { 0 };
+    SendMessage(hSource, EM_GETSCROLLPOS, 0, (LPARAM)&ptSource);
+    
+    // 设置目标控件的滚动位置
+    POINT ptTarget = { 0, ptSource.y };
+    SendMessage(hTarget, EM_SETSCROLLPOS, 0, (LPARAM)&ptTarget);
+    
+    g_isScrollingSync = false;
+}
+
+// Rich Edit控件1的子类化窗口过程
+LRESULT CALLBACK EditSubclassProc1(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    // 先调用原始窗口过程
+    LRESULT lResult = CallWindowProc(g_pOldEditProc1, hWnd, message, wParam, lParam);
+    
+    // 处理可能导致滚动的消息
+    switch (message)
+    {
+    case WM_VSCROLL:
+    case WM_MOUSEWHEEL:
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+        {
+            // 对于按键消息，只处理可能导致滚动的键
+            if (message == WM_KEYDOWN || message == WM_KEYUP)
+            {
+                switch (wParam)
+                {
+                case VK_UP:
+                case VK_DOWN:
+                case VK_PRIOR:
+                case VK_NEXT:
+                case VK_HOME:
+                case VK_END:
+                    break;
+                default:
+                    return lResult;
+                }
+            }
+            
+            // 同步滚动到另一个控件
+            if (hEdit2 && !g_isScrollingSync)
+            {
+                SyncScrollPosition(hEdit1, hEdit2);
+            }
+        }
+        break;
+    
+    case WM_DESTROY:
+        {
+            // 恢复原始窗口过程
+            if (g_pOldEditProc1)
+            {
+                SetWindowLongPtr(hWnd, GWLP_WNDPROC, (LONG_PTR)g_pOldEditProc1);
+                g_pOldEditProc1 = NULL;
+            }
+        }
+        break;
+    }
+    
+    return lResult;
+}
+
+// Rich Edit控件2的子类化窗口过程
+LRESULT CALLBACK EditSubclassProc2(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    // 先调用原始窗口过程
+    LRESULT lResult = CallWindowProc(g_pOldEditProc2, hWnd, message, wParam, lParam);
+    
+    // 处理可能导致滚动的消息
+    switch (message)
+    {
+    case WM_VSCROLL:
+    case WM_MOUSEWHEEL:
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+        {
+            // 对于按键消息，只处理可能导致滚动的键
+            if (message == WM_KEYDOWN || message == WM_KEYUP)
+            {
+                switch (wParam)
+                {
+                case VK_UP:
+                case VK_DOWN:
+                case VK_PRIOR:
+                case VK_NEXT:
+                case VK_HOME:
+                case VK_END:
+                    break;
+                default:
+                    return lResult;
+                }
+            }
+            
+            // 同步滚动到另一个控件
+            if (hEdit1 && !g_isScrollingSync)
+            {
+                SyncScrollPosition(hEdit2, hEdit1);
+            }
+        }
+        break;
+    
+    case WM_DESTROY:
+        {
+            // 恢复原始窗口过程
+            if (g_pOldEditProc2)
+            {
+                SetWindowLongPtr(hWnd, GWLP_WNDPROC, (LONG_PTR)g_pOldEditProc2);
+                g_pOldEditProc2 = NULL;
+            }
+        }
+        break;
+    }
+    
+    return lResult;
 }
